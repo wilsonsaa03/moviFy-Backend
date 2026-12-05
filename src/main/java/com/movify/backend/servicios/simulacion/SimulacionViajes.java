@@ -92,35 +92,63 @@ public class SimulacionViajes {
     @Value("${app.simulacion.velocidad-taxi-kmh:28}")
     private double velocidadTaxi;
     /** Tope de duración de cada tramo (s): el vehículo va más rápido por la misma ruta. 0 = sin tope. */
-    @Value("${app.simulacion.max-segundos:60}")
+    @Value("${app.simulacion.max-segundos:0}")
     private double maxSegundos;
+    /** Ya llegó cuando le falta esto o menos (metros). */
+    @Value("${app.simulacion.margen-llegada-m:1}")
+    private double margenLlegada = 1;
     @Value("${app.simulacion.paso-ms:1000}")
     private long pasoMs;
     /** false = no arranca el reloj (las pruebas llaman paso() a mano). */
     @Value("${app.simulacion.reloj:true}")
     private boolean conReloj;
 
-    private record RutaCacheada(int version, RutaSimulada ruta) {
+    private record RutaCacheada(int version, RutaSimulada ruta, PerfilVelocidad perfil) {
     }
 
-    /** Estado calculado en un instante: lo que ven el conductor, el pasajero y el backend. */
+    /**
+     * Estado calculado en un instante: lo que ven el conductor, el pasajero y el backend.
+     * `velocidadKmh` es la de crucero (la que elige el conductor); `factor` es la fracción de ella con la que va en
+     * ese punto (arranque, giros, llegada) y `restanteVirtual` los metros que faltan a velocidad de crucero.
+     */
     public record Estado(long servicioId, long conductorId, String fase, String estado, int version,
             double distancia, double recorrido, double velocidadKmh, double velocidadMostradaKmh,
-            RutaSimulada.Posicion posicion) {
+            RutaSimulada.Posicion posicion, double factor, double restanteVirtual) {
+
+        /** Sin perfil de velocidad (velocidad constante). */
+        public Estado(long servicioId, long conductorId, String fase, String estado, int version, double distancia,
+                double recorrido, double velocidadKmh, double velocidadMostradaKmh, RutaSimulada.Posicion posicion) {
+            this(servicioId, conductorId, fase, estado, version, distancia, recorrido, velocidadKmh, velocidadMostradaKmh,
+                    posicion, 1, Math.max(0, distancia - recorrido));
+        }
 
         public double restante() {
             return Math.max(0, distancia - recorrido);
         }
 
+        /** Velocidad en este instante: la de crucero por el factor del punto (0 si está quieto). */
+        public double velocidadActualKmh() {
+            return CORRIENDO.equals(estado) && restante() > 0 ? velocidadKmh * factor : 0;
+        }
+
         /**
          * Segundos que faltan, los que ve la gente: a la velocidad realista (aunque en pruebas el vehículo
-         * vaya más rápido para cumplir el tope de tiempo). Sin velocidad realista, a la velocidad actual.
+         * vaya más rápido para cumplir el tope de tiempo), contando lo que frena en giros y al llegar.
+         * Sin velocidad realista, a la velocidad actual.
          */
         public double etaSegundos() {
             double v = velocidadMostradaKmh > 0 ? velocidadMostradaKmh : velocidadKmh;
-            return v <= 0 ? 0 : restante() / (v / 3.6);
+            return v <= 0 ? 0 : restanteVirtual / (v / 3.6);
+        }
+
+        /** Cuántas veces la velocidad realista (1x, 2x, 4x). */
+        public double multiplicador() {
+            return velocidadMostradaKmh > 0 ? Math.round(velocidadKmh / velocidadMostradaKmh * 10) / 10.0 : 1;
         }
     }
+
+    /** Multiplicadores de los controles de prueba (sobre la velocidad realista del vehículo). */
+    static final Set<Double> MULTIPLICADORES = Set.of(1.0, 2.0, 4.0);
 
     /** Lo máximo que acepta la base (V26). */
     static final double VELOCIDAD_MAXIMA_KMH = 5000;
@@ -362,7 +390,8 @@ public class SimulacionViajes {
         for (Map<String, Object> f : sims) {
             Estado e = calcular(f, ahora);
             if (e == null) continue;
-            if (CORRIENDO.equals(e.estado()) && e.recorrido() >= e.distancia()) {
+            // Llega por distancia (nunca por tiempo): cuando le falta el margen o menos, queda en el punto final
+            if (CORRIENDO.equals(e.estado()) && e.restante() <= margenLlegada) {
                 db.update("""
                         UPDATE simulacion_viajes SET estado = 'llego', recorrido_m = distancia_m, marca_en = ?, actualizado_en = now()
                         WHERE servicio_id = ? AND version = ? AND estado = 'corriendo'
@@ -378,7 +407,7 @@ public class SimulacionViajes {
     private void publicarUbicacion(Estado e, boolean rastro) {
         RutaSimulada.Posicion p = e.posicion();
         int rumbo = (int) Math.round(p.rumbo()) % 360;
-        double vel = CORRIENDO.equals(e.estado()) && e.restante() > 0 ? e.velocidadKmh() : 0;
+        double vel = Math.round(e.velocidadActualKmh() * 10) / 10.0;
         db.update("""
                 INSERT INTO ubicacion_conductores (conductor_id, lat, lng, rumbo_grados, velocidad_kmh, precision_m, actualizado_en)
                 VALUES (?, ?, ?, ?, ?, 0, now())
@@ -405,7 +434,7 @@ public class SimulacionViajes {
     /** ¿El vehículo terminó la ruta de esa fase? (lo usa el conductor demo para avanzar solo). */
     public boolean llego(Long servicioId, String fase) {
         return estado(servicioId, System.currentTimeMillis())
-                .map(e -> fase.equals(e.fase()) && (LLEGO.equals(e.estado()) || e.restante() <= 0.01))
+                .map(e -> fase.equals(e.fase()) && (LLEGO.equals(e.estado()) || e.restante() <= margenLlegada))
                 .orElse(false);
     }
 
@@ -427,11 +456,25 @@ public class SimulacionViajes {
         r.put("restante_m", redondear(e.restante()));
         r.put("eta_s", Math.round(e.etaSegundos()));
         r.put("velocidad_kmh", e.velocidadKmh());
+        // Velocidad en este instante (frena en giros y al llegar), la realista del vehículo y el multiplicador (1x, 2x, 4x)
+        r.put("velocidad_actual_kmh", redondear(e.velocidadActualKmh()));
+        r.put("velocidad_base_kmh", e.velocidadMostradaKmh());
+        r.put("multiplicador", e.multiplicador());
         r.put("progreso", e.distancia() <= 0 ? 1 : redondear(e.recorrido() / e.distancia() * 1000) / 1000);
         r.put("lat", e.posicion().lat());
         r.put("lng", e.posicion().lng());
         r.put("rumbo", Math.round(e.posicion().rumbo()));
         r.put("servidor_ms", System.currentTimeMillis());
+        // Punto que eligió el pasajero para esta fase y a cuántos metros de él termina la ruta: si es más que unos
+        // metros, el punto no tiene acceso por la calle (edificio, zona privada) y el vehículo llega al acceso más cercano
+        double[] meta = metaDeFase(servicioId, e.fase());
+        if (meta != null) {
+            RutaSimulada ruta = ruta(servicioId, e.version());
+            double[] fin = ruta.vertice(ruta.vertices() - 1);
+            r.put("meta_lat", meta[0]);
+            r.put("meta_lng", meta[1]);
+            r.put("distancia_al_punto_m", redondear(RutaSimulada.metros(fin, meta)));
+        }
         if (versionApp == null || versionApp != e.version()) {
             RutaSimulada ruta = ruta(servicioId, e.version());
             List<double[]> puntos = new ArrayList<>(ruta.vertices());
@@ -443,18 +486,33 @@ public class SimulacionViajes {
 
     // ═══════════════════════ Controles ═══════════════════════
 
+    /** Punto de llegada de la fase: el origen (recogida) o el destino que eligió el pasajero. */
+    private double[] metaDeFase(Long servicioId, String fase) {
+        return db.queryForList("SELECT origen_lat, origen_lng, destino_lat, destino_lng FROM servicios WHERE id = ?", servicioId)
+                .stream().findFirst().map(s -> RECOGIDA.equals(fase)
+                        ? new double[] { Datos.num(s.get("origen_lat")), Datos.num(s.get("origen_lng")) }
+                        : new double[] { Datos.num(s.get("destino_lat")), Datos.num(s.get("destino_lng")) })
+                .orElse(null);
+    }
+
     /** iniciar · pausar · reanudar · reiniciar · finalizar · velocidad. Solo el conductor asignado o el personal. */
     public Map<String, Object> controlar(Long servicioId, Long usuarioId, boolean personal, String accion, Double velocidadKmh) {
+        return controlar(servicioId, usuarioId, personal, accion, velocidadKmh, null);
+    }
+
+    /** Igual, y la velocidad también como multiplicador de la realista (1, 2 o 4). */
+    public Map<String, Object> controlar(Long servicioId, Long usuarioId, boolean personal, String accion, Double velocidadKmh,
+            Double multiplicador) {
         exigirParticipante(servicioId, usuarioId, personal, true);
-        aplicar(servicioId, accion, velocidadKmh);
+        aplicar(servicioId, accion, velocidadKmh, multiplicador);
         return consultar(servicioId, usuarioId, personal, null);
     }
 
     private void controlarSistema(Long servicioId, String accion) {
-        aplicar(servicioId, accion, null);
+        aplicar(servicioId, accion, null, null);
     }
 
-    private void aplicar(Long servicioId, String accion, Double velocidadKmh) {
+    private void aplicar(Long servicioId, String accion, Double velocidadKmh, Double multiplicador) {
         tx.executeWithoutResult(st -> {
             Map<String, Object> f = db.queryForList("SELECT * FROM simulacion_viajes WHERE servicio_id = ? FOR UPDATE", servicioId)
                     .stream().findFirst()
@@ -483,11 +541,17 @@ public class SimulacionViajes {
                     recorrido = e.distancia();
                 }
                 case "velocidad" -> {
-                    if (velocidadKmh == null || velocidadKmh < VELOCIDAD_CONTROL_MIN_KMH || velocidadKmh > VELOCIDAD_CONTROL_MAX_KMH) {
+                    Double pedida = velocidadKmh;
+                    if (multiplicador != null) {
+                        if (!MULTIPLICADORES.contains(multiplicador)) throw new ReglaNegocioException(400, "La velocidad debe ser 1x, 2x o 4x");
+                        double base = e.velocidadMostradaKmh() > 0 ? e.velocidadMostradaKmh() : e.velocidadKmh();
+                        pedida = base * multiplicador;
+                    }
+                    if (pedida == null || pedida < VELOCIDAD_CONTROL_MIN_KMH || pedida > VELOCIDAD_CONTROL_MAX_KMH) {
                         throw new ReglaNegocioException(400, "La velocidad debe estar entre 5 y 120 km/h");
                     }
                     nuevo = e.estado();
-                    velocidad = velocidadKmh;
+                    velocidad = pedida;
                 }
                 default -> throw new ReglaNegocioException("Acción desconocida: " + accion);
             }
@@ -495,8 +559,10 @@ public class SimulacionViajes {
                     UPDATE simulacion_viajes SET estado = ?, recorrido_m = ?, velocidad_kmh = ?, marca_en = ?, actualizado_en = now()
                     WHERE servicio_id = ?
                     """, nuevo, recorrido, velocidad, marca, servicioId);
+            PerfilVelocidad perfil = perfil(servicioId, e.version());
             Estado despues = new Estado(e.servicioId(), e.conductorId(), e.fase(), nuevo, e.version(), e.distancia(),
-                    recorrido, velocidad, e.velocidadMostradaKmh(), ruta(servicioId, e.version()).en(recorrido));
+                    recorrido, velocidad, e.velocidadMostradaKmh(), ruta(servicioId, e.version()).en(recorrido),
+                    perfil.factorEn(recorrido), perfil.largoVirtual() - perfil.aVirtual(recorrido));
             publicarUbicacion(despues, false);
             // El pasajero ve la pausa, el cambio de velocidad o el "llegar ya" al instante (WebSocket)
             tiempoReal.publicar(servicioId, "simulacion", Map.of("estado", nuevo, "velocidad_kmh", velocidad));
@@ -526,10 +592,20 @@ public class SimulacionViajes {
         double distancia = ruta.largo();
         double velocidad = Datos.num(f.get("velocidad_kmh"));
         long marca = ((Timestamp) f.get("marca_en")).getTime();
-        double s = recorridoEn(estado, Datos.num(f.get("recorrido_m")), marca, velocidad, distancia, ahora);
+        // Avanza a velocidad de crucero en metros virtuales y se pasa a metros reales con el perfil (arranque,
+        // giros, llegada). Es la misma cuenta de la app (simulacion-viaje.service.ts).
+        PerfilVelocidad perfil = perfil(id, version);
+        double u = recorridoEn(estado, perfil.aVirtual(Datos.num(f.get("recorrido_m"))), marca, velocidad, perfil.largoVirtual(), ahora);
+        double s = perfil.aReal(u);
         double mostrada = f.get("velocidad_mostrada_kmh") == null ? 0 : Datos.num(f.get("velocidad_mostrada_kmh"));
         return new Estado(id, Datos.aLong(f.get("conductor_id")), (String) f.get("fase"), estado, version,
-                distancia, s, velocidad, mostrada, ruta.en(s));
+                distancia, s, velocidad, mostrada, ruta.en(s), perfil.factorEn(s), Math.max(0, perfil.largoVirtual() - u));
+    }
+
+    private PerfilVelocidad perfil(Long servicioId, int version) {
+        ruta(servicioId, version);
+        RutaCacheada c = cache.get(servicioId);
+        return c.perfil();
     }
 
     /** La geometría se lee una vez por versión (las demás veces sale de la memoria). */
@@ -543,7 +619,7 @@ public class SimulacionViajes {
             List<double[]> puntos = json.readValue((String) f.get(0).get("g"), new TypeReference<List<double[]>>() {
             });
             RutaSimulada r = new RutaSimulada(puntos);
-            cache.put(servicioId, new RutaCacheada(((Number) f.get(0).get("version")).intValue(), r));
+            cache.put(servicioId, new RutaCacheada(((Number) f.get(0).get("version")).intValue(), r, new PerfilVelocidad(r)));
             return r;
         } catch (Exception e) {
             log.error("Simulación: geometría dañada en el servicio {}", servicioId, e);

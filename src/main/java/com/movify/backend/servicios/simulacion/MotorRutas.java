@@ -47,6 +47,9 @@ public class MotorRutas {
     private String perfilTaxi;
     @Value("${app.simulacion.perfil-moto:driving}")
     private String perfilMoto;
+    /** Si el punto marcado está a esto o menos de la calle, la ruta llega hasta el punto exacto. */
+    @Value("${app.simulacion.acceso-directo-m:20}")
+    private double accesoDirectoM = 20;
 
     /** Ruta por las calles pasando por los puntos en orden ([lat, lng] cada uno). */
     public Optional<Ruta> ruta(String tipoVehiculo, List<double[]> puntos) {
@@ -65,11 +68,19 @@ public class MotorRutas {
                 log.warn("Simulación: OSRM respondió {}", res.statusCode());
                 return Optional.empty();
             }
-            JsonNode r = json.readTree(res.body()).path("routes").path(0);
+            JsonNode raiz = json.readTree(res.body());
+            JsonNode r = raiz.path("routes").path(0);
             JsonNode coordenadas = r.path("geometry").path("coordinates");
             if (!coordenadas.isArray() || coordenadas.size() < 2) return Optional.empty();
             List<double[]> g = new ArrayList<>(coordenadas.size());
             for (JsonNode c : coordenadas) g.add(new double[] { c.get(1).asDouble(), c.get(0).asDouble() });
+            // Punto exacto: OSRM termina la ruta en la calle más cercana al punto marcado. Si el punto está a pocos
+            // metros de esa calle, el último tramo llega hasta él; si está más lejos (edificio, zona sin vía),
+            // el vehículo se queda en el acceso de la calle y la app avisa a cuántos metros quedó el punto.
+            double[] meta = puntos.get(puntos.size() - 1);
+            JsonNode ultimo = raiz.path("waypoints").path(puntos.size() - 1);
+            double alaCalle = ultimo.path("distance").asDouble(RutaSimulada.metros(g.get(g.size() - 1), meta));
+            if (alaCalle > 0.5 && alaCalle <= accesoDirectoM) g.add(new double[] { meta[0], meta[1] });
             // La distancia se mide con la misma fórmula que usa el movimiento (no la de OSRM): cuadra exacto
             double largo = new RutaSimulada(g).largo();
             return Optional.of(new Ruta(g, largo, r.path("duration").asDouble(0), perfil));

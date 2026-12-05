@@ -20,7 +20,8 @@ import com.movify.backend.seguridad.SesionActual;
  *   GET  /api/servicios/{id}/simulacion?version=N     estado actual (+ la ruta si la app tiene otra versión)
  *                                                     204 = este servicio no se simula
  *   POST /api/servicios/{id}/simulacion/{accion}      iniciar | pausar | reanudar | reiniciar | finalizar | velocidad
- *                                                     body opcional { "velocidad_kmh": 40 }  (solo el conductor)
+ *                                                     body opcional { "velocidad_kmh": 40 } o { "multiplicador": 2 }
+ *                                                     (1x, 2x, 4x de la velocidad realista; solo el conductor)
  */
 @RestController
 @RequestMapping("/api/servicios/{id}/simulacion")
@@ -34,7 +35,8 @@ public class SimulacionControlador {
         this.sesion = sesion;
     }
 
-    public record ControlRequest(Double velocidad_kmh) {
+    /** velocidad_kmh (5–120) o multiplicador de la velocidad realista (1, 2 o 4). */
+    public record ControlRequest(Double velocidad_kmh, Double multiplicador) {
     }
 
     @GetMapping
@@ -49,6 +51,6 @@ public class SimulacionControlador {
             @RequestBody(required = false) ControlRequest body) {
         if (!simulacion.habilitada()) throw new RecursoNoEncontradoException("La simulación de viajes está apagada");
         return simulacion.controlar(id, sesion.usuarioId(), sesion.esPersonal(), accion,
-                body == null ? null : body.velocidad_kmh());
+                body == null ? null : body.velocidad_kmh(), body == null ? null : body.multiplicador());
     }
 }
